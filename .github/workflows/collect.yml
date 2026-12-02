@@ -1,0 +1,84 @@
+# Runs the Tidemark collector every hour and publishes its data as assets of the tidemark-data release.
+name: Collect
+
+on:
+  schedule:
+    - cron: "12 * * * *" # every hour; snapshots land at about :04
+  workflow_dispatch:
+    inputs:
+      force_keepalive:
+        description: Add the keepalive commit even if the branch has a recent one
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: collect
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        shell: bash
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      # The source repo's name comes only from a secret, so the public log masks it.
+      - name: Source
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ secrets.SOURCE_REPO }}
+          ssh-key: ${{ secrets.SOURCE_DEPLOY_KEY }}
+          ref: main
+          path: src
+          persist-credentials: false
+
+      - name: Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - name: Collect
+        run: node src/tools/tidemark/collect.mjs --release tidemark-data
+        env:
+          BLIZZARD_CLIENT_ID: ${{ secrets.BLIZZARD_CLIENT_ID }}
+          BLIZZARD_CLIENT_SECRET: ${{ secrets.BLIZZARD_CLIENT_SECRET }}
+
+      - name: Publish sync.ps1
+        run: |
+          names=$(gh release view tidemark-data --json assets --jq '.assets[].name')
+          if grep -qx sync.ps1 <<<"$names"; then
+            mkdir -p "$RUNNER_TEMP/release"
+            gh release download tidemark-data --pattern sync.ps1 --dir "$RUNNER_TEMP/release"
+            if cmp -s "$RUNNER_TEMP/release/sync.ps1" src/tools/tidemark/sync.ps1; then
+              echo "sync.ps1 is up to date"
+              exit 0
+            fi
+          fi
+          gh release upload tidemark-data src/tools/tidemark/sync.ps1 --clobber
+          echo "uploaded sync.ps1"
+
+      # GitHub disables schedules after 60 days without repo activity. A commit made
+      # through GITHUB_TOKEN is authored by github-actions[bot] and starts no workflow.
+      - name: Keepalive
+        if: ${{ !cancelled() }}
+        env:
+          FORCE_KEEPALIVE: ${{ inputs.force_keepalive }}
+        run: |
+          branch=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)
+          head=$(gh api "repos/$GITHUB_REPOSITORY/commits/$branch" --jq '[.sha, .commit.tree.sha, .commit.committer.date] | join(" ")')
+          read -r sha tree date <<<"$head"
+          age=$(( $(date +%s) - $(date -d "$date" +%s) ))
+          if [ "$FORCE_KEEPALIVE" != true ] && [ "$age" -le $(( 50 * 86400 )) ]; then
+            echo "newest commit on $branch is $(( age / 86400 )) days old"
+            exit 0
+          fi
+          commit=$(gh api "repos/$GITHUB_REPOSITORY/git/commits" -f message='Keep the schedule active' -f tree="$tree" -f "parents[]=$sha" --jq .sha)
+          gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/heads/$branch" -f sha="$commit" --silent
+          echo "added $commit to $branch"
